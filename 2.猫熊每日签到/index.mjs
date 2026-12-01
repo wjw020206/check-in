@@ -1,6 +1,9 @@
 import nodemailer from 'nodemailer'
 
 const DEFAULT_CHECKIN_URL = 'https://mxwljsq.com/user/checkin'
+const ACCESS_REFRESH_PATH = '/api/v2/auth/jwt_token/jwt_access_refresh'
+const USER_AGENT =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0'
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_SMTP_PORT = 465
 const DEFAULT_SMTP_SECURE = true
@@ -62,7 +65,7 @@ function buildCookieHeader(event) {
  *   trustedCheckinUrl: string,
  *   userId: string,
  *   cookie: string,
- *   accessToken: string,
+ *   refreshToken: string,
  *   timeoutMs: number,
  *   mail: {
  *     enabled: boolean,
@@ -82,9 +85,9 @@ function getConfig(event = {}) {
   return {
     checkinUrl: firstNonEmpty(event.checkinUrl, trustedCheckinUrl),
     trustedCheckinUrl,
-    userId: firstNonEmpty(event.uid, process.env.PANDA_UID),
+    userId: firstNonEmpty(event.uid),
     cookie: buildCookieHeader(event),
-    accessToken: firstNonEmpty(process.env.PANDA_ACCESS_TOKEN).replace(/^Bearer(?:\s+|$)/i, ''),
+    refreshToken: firstNonEmpty(process.env.PANDA_REFRESH_TOKEN),
     timeoutMs: Number(firstNonEmpty(event.timeoutMs) || DEFAULT_TIMEOUT_MS),
     mail: {
       enabled: true,
@@ -113,6 +116,39 @@ function tryParseJson(text) {
   } catch {
     return null
   }
+}
+
+async function refreshAccessToken(origin, refreshToken, timeoutMs) {
+  let response
+  try {
+    response = await fetch(new URL(ACCESS_REFRESH_PATH, origin).href, {
+      method: 'POST',
+      headers: {
+        Accept: '*/*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        'Content-Type': 'application/json',
+        Origin: origin,
+        'User-Agent': USER_AGENT,
+      },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch {
+    throw new Error('Access Token 刷新请求失败。')
+  }
+
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    throw new Error(`Access Token 刷新失败（HTTP ${response.status}），请检查 Refresh Token 是否有效。`)
+  }
+
+  const payload = await response.json().catch(() => null)
+  const accessToken = payload?.result?.access_token
+  if (payload?.is_success !== true || typeof accessToken !== 'string' || !/^[!-~]+$/.test(accessToken)) {
+    throw new Error('刷新接口未返回有效的 Access Token，请检查 Refresh Token 是否有效。')
+  }
+  return accessToken
 }
 
 function isAlreadyCheckedIn(payload) {
@@ -271,10 +307,13 @@ export const main_handler = async (event = {}, context = {}) => {
     )
   }
 
-  if (!/^[!-~]+$/.test(config.accessToken)) {
+  if (!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(config.refreshToken)) {
     return finalizeFailure(
       config,
-      buildFailureResult('validate_config', '请在 PANDA_ACCESS_TOKEN 中配置有效的 Bearer Token。'),
+      buildFailureResult(
+        'validate_config',
+        '请在 PANDA_REFRESH_TOKEN 中填写完整的 Refresh Token，JWT 应包含以点分隔的三段。',
+      ),
       context,
     )
   }
@@ -299,14 +338,20 @@ export const main_handler = async (event = {}, context = {}) => {
     )
   }
 
+  let accessToken
+  try {
+    accessToken = await refreshAccessToken(checkinUrl.origin, config.refreshToken, config.timeoutMs)
+  } catch (error) {
+    return finalizeFailure(config, buildFailureResult('refresh_token', error.message), context)
+  }
+
   const headers = {
     Accept: 'application/json, text/javascript, */*; q=0.01',
     'Accept-Language': 'zh-CN,zh;q=0.9',
-    Authorization: `Bearer ${config.accessToken}`,
+    Authorization: `Bearer ${accessToken}`,
     Cookie: config.cookie,
     Origin: checkinUrl.origin,
-    'User-Agent':
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
+    'User-Agent': USER_AGENT,
     'X-Requested-With': 'XMLHttpRequest',
   }
 
@@ -355,7 +400,7 @@ export const main_handler = async (event = {}, context = {}) => {
     alreadyChecked,
     response: payload ?? responseText,
     ...(response.status === 401 && {
-      message: '签到认证失败，请更新 PANDA_ACCESS_TOKEN 和 PANDA_COOKIE。',
+      message: '使用刷新后的 Access Token 签到仍返回 401，请检查 PANDA_COOKIE 和刷新凭证。',
     }),
   }
 
