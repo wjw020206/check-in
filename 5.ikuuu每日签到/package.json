@@ -1,0 +1,11 @@
+{
+  "name": "ikuuu-checkin",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.11.x"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.2"
+  }
+}

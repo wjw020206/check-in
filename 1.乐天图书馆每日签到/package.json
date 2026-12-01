@@ -3,9 +3,9 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": "20.19.x"
+    "node": "24.11.x"
   },
   "dependencies": {
-    "nodemailer": "^8.0.6"
+    "nodemailer": "^10.6.2"
   }
 }
