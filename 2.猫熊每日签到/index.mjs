@@ -58,8 +58,11 @@ function buildCookieHeader(event) {
  *
  * @param {Record<string, unknown>} [event={}] - 云函数事件参数。
  * @returns {{
+ *   checkinUrl: string,
+ *   trustedCheckinUrl: string,
  *   userId: string,
  *   cookie: string,
+ *   accessToken: string,
  *   timeoutMs: number,
  *   mail: {
  *     enabled: boolean,
@@ -75,14 +78,13 @@ function buildCookieHeader(event) {
  * }} 归一化后的配置对象。
  */
 function getConfig(event = {}) {
+  const trustedCheckinUrl = firstNonEmpty(process.env.PANDA_CHECKIN_URL, DEFAULT_CHECKIN_URL)
   return {
-    checkinUrl: firstNonEmpty(
-      event.checkinUrl,
-      process.env.PANDA_CHECKIN_URL,
-      DEFAULT_CHECKIN_URL,
-    ),
+    checkinUrl: firstNonEmpty(event.checkinUrl, trustedCheckinUrl),
+    trustedCheckinUrl,
     userId: firstNonEmpty(event.uid, process.env.PANDA_UID),
     cookie: buildCookieHeader(event),
+    accessToken: firstNonEmpty(process.env.PANDA_ACCESS_TOKEN).replace(/^Bearer(?:\s+|$)/i, ''),
     timeoutMs: Number(firstNonEmpty(event.timeoutMs) || DEFAULT_TIMEOUT_MS),
     mail: {
       enabled: true,
@@ -99,18 +101,6 @@ function getConfig(event = {}) {
       ),
     },
   }
-}
-
-function maskValue(value, start = 6, end = 4) {
-  if (!value) {
-    return ''
-  }
-
-  if (value.length <= start + end) {
-    return `${value.slice(0, 2)}***`
-  }
-
-  return `${value.slice(0, start)}***${value.slice(-end)}`
 }
 
 function tryParseJson(text) {
@@ -281,23 +271,49 @@ export const main_handler = async (event = {}, context = {}) => {
     )
   }
 
+  if (!/^[!-~]+$/.test(config.accessToken)) {
+    return finalizeFailure(
+      config,
+      buildFailureResult('validate_config', '请在 PANDA_ACCESS_TOKEN 中配置有效的 Bearer Token。'),
+      context,
+    )
+  }
+
+  let checkinUrl
+  try {
+    checkinUrl = new URL(config.checkinUrl)
+    const trustedOrigin = new URL(config.trustedCheckinUrl).origin
+    if (
+      checkinUrl.protocol !== 'https:' ||
+      checkinUrl.origin !== trustedOrigin ||
+      checkinUrl.username ||
+      checkinUrl.password
+    ) {
+      throw new Error('Invalid check-in origin')
+    }
+  } catch {
+    return finalizeFailure(
+      config,
+      buildFailureResult('validate_config', '签到地址必须使用 HTTPS，并与配置的站点同源。'),
+      context,
+    )
+  }
+
   const headers = {
     Accept: 'application/json, text/javascript, */*; q=0.01',
-    'Cache-Control': 'no-cache',
+    'Accept-Language': 'zh-CN,zh;q=0.9',
+    Authorization: `Bearer ${config.accessToken}`,
     Cookie: config.cookie,
-    Origin: 'https://mxwljsq.com',
-    Pragma: 'no-cache',
-    Referer: 'https://mxwljsq.com/user/',
+    Origin: checkinUrl.origin,
     'User-Agent':
-      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36 Edg/147.0.0.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36 Edg/158.0.0.0',
     'X-Requested-With': 'XMLHttpRequest',
   }
 
   console.log('checkin request prepared', {
     requestId: context.request_id || context.requestId || '',
-    url: config.checkinUrl,
+    url: `${checkinUrl.origin}${checkinUrl.pathname}`,
     userId: config.userId,
-    cookiePreview: maskValue(config.cookie),
     timeoutMs: config.timeoutMs,
     smtpHost: config.mail.host,
     mailTo: config.mail.to,
@@ -307,10 +323,11 @@ export const main_handler = async (event = {}, context = {}) => {
   let responseText = ''
 
   try {
-    response = await fetch(config.checkinUrl, {
+    response = await fetch(checkinUrl.href, {
       method: 'POST',
       headers,
       body: '',
+      redirect: 'manual',
       signal: AbortSignal.timeout(config.timeoutMs),
     })
     responseText = await response.text()
@@ -337,6 +354,9 @@ export const main_handler = async (event = {}, context = {}) => {
     statusText: response.statusText,
     alreadyChecked,
     response: payload ?? responseText,
+    ...(response.status === 401 && {
+      message: '签到认证失败，请更新 PANDA_ACCESS_TOKEN 和 PANDA_COOKIE。',
+    }),
   }
 
   if (success) {
