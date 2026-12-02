@@ -1,0 +1,12 @@
+{
+  "name": "shuxin-checkin",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "24.11.x"
+  },
+  "dependencies": {
+    "nodemailer": "^10.6.2",
+    "ssh2-sftp-client": "^13.0.1"
+  }
+}
