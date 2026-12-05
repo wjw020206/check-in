@@ -6,7 +6,7 @@
     "node": "24.11.x"
   },
   "dependencies": {
-    "nodemailer": "^10.6.2",
-    "ssh2-sftp-client": "^13.0.1"
+    "cos-nodejs-sdk-v5": "^3.0.0",
+    "nodemailer": "^10.6.2"
   }
 }

@@ -1,37 +1,11 @@
-import { createHash } from 'node:crypto'
-import { mkdir, open, readFile, rename, rm, rmdir } from 'node:fs/promises'
-import { posix, resolve } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import COS from 'cos-nodejs-sdk-v5'
 import nodemailer from 'nodemailer'
-import SftpClient from 'ssh2-sftp-client'
 
 const SITE_ORIGIN = 'https://shuxin79.top'
 const REFRESH_URL = `${SITE_ORIGIN}/api/v1/auth/refresh`
 const CHECKIN_URL = `${SITE_ORIGIN}/api/v1/daily-checkin/claim`
 const DRAW_URL = `${SITE_ORIGIN}/api/v1/daily-checkin/draw`
-const DEFAULT_TOKEN_FILE = fileURLToPath(new URL('./refresh-token.txt', import.meta.url))
-const LOCAL_FILES = {
-  mkdir: (path) => mkdir(path, { mode: 0o700 }),
-  read: (path) => readFile(path, 'utf8'),
-  prepare: async (path) => {
-    const file = await open(path, 'wx', 0o600)
-    await file.close()
-  },
-  write: async (path, value) => {
-    const file = await open(path, 'r+')
-    try {
-      await file.writeFile(value, 'utf8')
-      await file.sync()
-    } finally {
-      await file.close()
-    }
-  },
-  rename,
-  cleanup: async (dir, path) => {
-    await rm(path, { force: true })
-    await rmdir(dir)
-  },
-}
+const DEFAULT_TOKEN_KEY = 'shuxin/refresh-token.txt'
 
 const DEFAULT_TIMEOUT_MS = 15000
 const DEFAULT_SMTP_PORT = 465
@@ -77,13 +51,12 @@ function parseBoolean(value, defaultValue = false) {
 
 function getConfig(event = {}) {
   return {
-    tokenFile: firstNonEmpty(process.env.SHUXIN_REFRESH_TOKEN_FILE),
-    sftp: {
-      host: firstNonEmpty(process.env.SHUXIN_SFTP_HOST),
-      port: Number(firstNonEmpty(process.env.SHUXIN_SFTP_PORT) || 22),
-      username: firstNonEmpty(process.env.SHUXIN_SFTP_USERNAME),
-      password: process.env.SHUXIN_SFTP_PASSWORD,
-      fingerprint: firstNonEmpty(process.env.SHUXIN_SFTP_HOST_FINGERPRINT),
+    cos: {
+      secretId: firstNonEmpty(process.env.COS_SECRET_ID),
+      secretKey: firstNonEmpty(process.env.COS_SECRET_KEY),
+      bucket: firstNonEmpty(process.env.COS_BUCKET),
+      region: firstNonEmpty(process.env.COS_REGION),
+      key: firstNonEmpty(process.env.COS_KEY, DEFAULT_TOKEN_KEY),
     },
     timeoutMs: Number(firstNonEmpty(event.timeoutMs) || DEFAULT_TIMEOUT_MS),
     mail: {
@@ -269,27 +242,61 @@ async function refreshAccessToken(refreshToken, timeoutMs) {
   return payload.data
 }
 
-async function refreshFromFile(config, files, tokenFile) {
-  const lockDir = `${tokenFile}.lock`
-  const pendingFile = `${lockDir}/refresh-token.txt`
-
-  try {
-    await files.mkdir(lockDir)
-  } catch {
-    return buildFailureResult('token_file', '无法锁定刷新令牌文件，请检查目录权限或是否已有任务持锁。')
+async function refreshFromCos(config) {
+  const { secretId, secretKey, bucket, region, key } = config.cos
+  if (!secretId || !secretKey || !/^[a-z0-9-]+-\d+$/.test(bucket)
+      || !/^[a-z0-9-]+$/.test(region) || key.startsWith('/') || key.endsWith('/')) {
+    return buildFailureResult('validate_config', '请检查 COS_SECRET_ID、COS_SECRET_KEY、COS_BUCKET、COS_REGION 和 COS_KEY。')
   }
 
-  let preservePending = false
+  const client = new COS({ SecretId: secretId, SecretKey: secretKey, Timeout: config.timeoutMs })
+  const tokenObject = { Bucket: bucket, Region: region, Key: key }
+  const lockObject = { ...tokenObject, Key: `${key}.lock` }
+  const privateText = { ACL: 'private', ContentType: 'text/plain; charset=utf-8', CacheControl: 'no-store' }
+
+  try {
+    await client.putObject({
+      ...lockObject,
+      ...privateText,
+      Body: Buffer.alloc(0),
+      Headers: { 'x-cos-forbid-overwrite': 'true' },
+    })
+  } catch (error) {
+    const message = error.statusCode === 409
+      ? 'COS 中已有刷新令牌锁，请检查是否有任务在运行或有上次保存失败留下的锁。'
+      : '无法创建 COS 刷新令牌锁，请检查存储桶配置、写入权限和网络。'
+    return buildFailureResult('token_file', message)
+  }
+
+  let preserveLock = false
   try {
     let refreshToken
     try {
-      refreshToken = (await files.read(tokenFile)).trim()
-      if (!/^[!-~]+$/.test(refreshToken)) {
-        return buildFailureResult('token_file', '刷新令牌文件应只包含一行令牌原文。')
+      const { Body } = await client.getObject(tokenObject)
+      refreshToken = Body.toString('utf8').trim()
+    } catch (error) {
+      const status = error?.statusCode
+      const errorCode = firstNonEmpty(error?.error?.Code, error?.code)
+      const cosCode = /^[A-Za-z0-9_]{1,80}$/.test(errorCode) ? errorCode : undefined
+      const requestId = firstNonEmpty(error?.headers?.['x-cos-request-id'])
+      const cosRequestId = /^[A-Za-z0-9_=-]{1,120}$/.test(requestId) ? requestId : undefined
+      let hint = '请检查对象路径、读取权限和网络。'
+      if (status === 404) {
+        hint = '请确认文件已上传到配置的存储桶和对象路径，路径区分大小写。'
+      } else if (status === 401 || status === 403) {
+        hint = '请检查 COS 凭据和目标对象的 cos:GetObject 权限。'
+      } else if (!status && cosCode) {
+        hint = '请检查云函数到 COS 的网络连接和超时配置。'
       }
-      await files.prepare(pendingFile)
-    } catch {
-      return buildFailureResult('token_file', '无法读取刷新令牌文件或创建临时文件，请检查路径及权限。')
+      const codeLabel = cosCode ? `（${cosCode}）` : ''
+      return buildFailureResult('token_file', `无法读取 COS 刷新令牌 ${bucket}/${key}${codeLabel}。${hint}`, {
+        status,
+        cosCode,
+        cosRequestId,
+      })
+    }
+    if (!/^[!-~]+$/.test(refreshToken)) {
+      return buildFailureResult('token_file', 'COS 刷新令牌文件应只包含一行令牌原文。')
     }
 
     let data
@@ -299,19 +306,21 @@ async function refreshFromFile(config, files, tokenFile) {
       return buildFailureResult('refresh_token', error.message)
     }
 
-    try {
-      const nextToken = data?.refresh_token
-      if (nextToken != null && (typeof nextToken !== 'string' || !/^[!-~]+$/.test(nextToken))) {
-        return buildFailureResult('token_file', '刷新接口返回了无效的新刷新令牌。')
+    const nextToken = data?.refresh_token
+    if (nextToken != null && (typeof nextToken !== 'string' || !/^[!-~]+$/.test(nextToken))) {
+      return buildFailureResult('token_file', '刷新接口返回了无效的新刷新令牌。')
+    }
+    if (nextToken && nextToken !== refreshToken) {
+      const update = { ...privateText, Body: Buffer.from(`${nextToken}\n`, 'utf8') }
+      // 新令牌先写入锁对象，正式对象更新失败时可从锁对象恢复。
+      preserveLock = true
+      try {
+        await client.putObject({ ...lockObject, ...update })
+        await client.putObject({ ...tokenObject, ...update })
+      } catch {
+        return buildFailureResult('token_file', '无法保存新的刷新令牌，已保留 COS 锁。请检查锁中是否有可恢复的令牌。')
       }
-      if (nextToken && nextToken !== refreshToken) {
-        await files.write(pendingFile, `${nextToken}\n`)
-        preservePending = true
-        await files.rename(pendingFile, tokenFile)
-        preservePending = false
-      }
-    } catch {
-      return buildFailureResult('token_file', '无法保存新的刷新令牌，请检查文件及目录权限。')
+      preserveLock = false
     }
 
     const accessToken = data?.access_token
@@ -320,60 +329,13 @@ async function refreshFromFile(config, files, tokenFile) {
     }
     return { success: true, accessToken }
   } finally {
-    if (!preservePending) {
+    if (!preserveLock) {
       try {
-        await files.cleanup(lockDir, pendingFile)
+        await client.deleteObject(lockObject)
       } catch {
-        console.error('无法清理刷新令牌文件的锁目录。')
+        console.error('无法删除 COS 刷新令牌锁，请检查删除权限和网络。')
       }
     }
-  }
-}
-
-async function refreshWithConfiguredStorage(config) {
-  const { sftp, tokenFile } = config
-  const { host, port, username, password, fingerprint } = sftp
-  if (!host && !username && !password && !fingerprint && !process.env.SHUXIN_SFTP_PORT) {
-    return refreshFromFile(config, LOCAL_FILES, resolve(tokenFile || DEFAULT_TOKEN_FILE))
-  }
-
-  if (!host || !username || !password || !/^SHA256:[A-Za-z0-9+/]{43}$/.test(fingerprint)
-      || !Number.isInteger(port) || port < 1 || port > 65535 || !posix.isAbsolute(tokenFile)) {
-    return buildFailureResult('validate_config', '请检查 SFTP 地址、端口、账号、密码、主机指纹和远程文件绝对路径。')
-  }
-
-  const client = new SftpClient()
-  try {
-    await client.connect({
-      host,
-      port,
-      username,
-      password,
-      readyTimeout: config.timeoutMs,
-      algorithms: { serverHostKey: ['ssh-ed25519'] },
-      hostVerifier: (key) => {
-        const digest = createHash('sha256').update(key).digest('base64').replace(/=+$/, '')
-        return `SHA256:${digest}` === fingerprint
-      },
-    })
-
-    const files = {
-      mkdir: (path) => client.mkdir(path),
-      read: async (path) => (await client.get(path)).toString('utf8'),
-      prepare: (path) => client.put(Buffer.alloc(0), path, {
-        writeStreamOptions: { flags: 'wx', mode: 0o600 },
-      }),
-      write: (path, value) => client.put(Buffer.from(value, 'utf8'), path, {
-        writeStreamOptions: { flags: 'w', mode: 0o600 },
-      }),
-      rename: (source, target) => client.posixRename(source, target),
-      cleanup: (dir) => client.rmdir(dir, true),
-    }
-    return await refreshFromFile(config, files, tokenFile)
-  } catch {
-    return buildFailureResult('sftp', 'SFTP 连接或会话失败，请检查公网连通性、账号密码及主机指纹。')
-  } finally {
-    await client.end().catch(() => console.error('无法正常关闭 SFTP 会话。'))
   }
 }
 
@@ -423,7 +385,7 @@ async function postDailyAction(url, accessToken, timeoutMs) {
 export const main_handler = async (event = {}, context = {}) => {
   const config = getConfig(event)
 
-  const refresh = await refreshWithConfiguredStorage(config)
+  const refresh = await refreshFromCos(config)
   if (!refresh.success) {
     return finalizeFailure(config, refresh, context)
   }
